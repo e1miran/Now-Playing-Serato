@@ -1,21 +1,22 @@
 """ tools for the upgrade tests """
 
-import contextlib
 import os
+import subprocess
 import sys
-
-import psutil
-
-if sys.platform == 'darwin':
-    import pwd
 
 
 def reboot_macosx_prefs():
     ''' work around Mac OS X's preference caching '''
     if sys.platform == 'darwin':
-        for process in psutil.process_iter():
-            with contextlib.suppress(psutil.NoSuchProcess):  # Windows blows
-                if 'cfprefsd' in process.name() and pwd.getpwuid(
-                        os.getuid()).pw_name == process.username():
-                    process.terminate()
-                    process.wait()
+        # Use pkill to kill cfprefsd processes for current user
+        # This replaces psutil with standard Unix tools
+        username = os.getenv('USER')
+        if username:
+            try:
+                # More precise: kill only cfprefsd processes owned by current user
+                subprocess.run(['pkill', '-u', username, 'cfprefsd'], 
+                              check=False, 
+                              capture_output=True)
+            except FileNotFoundError:
+                # pkill not available, skip cleanup
+                pass
