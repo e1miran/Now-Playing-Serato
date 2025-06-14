@@ -1,5 +1,8 @@
+
 #!/usr/bin/env python3
 ''' test utils not covered elsewhere '''
+
+from unittest.mock import Mock
 
 import nowplaying.utils  # pylint: disable=import-error
 
@@ -259,3 +262,65 @@ def test_artist_variations9():
     assert namelist[0] == "a★teens"
     assert namelist[1] == "a teens"  # less than ideal
     assert len(namelist) == 2
+
+
+def test_safe_stopevent_check_normal():
+    ''' Test safe_stopevent_check with normal stopevent behavior '''
+    # Test normal case - stopevent not set
+    mock_stopevent = Mock()
+    mock_stopevent.is_set.return_value = False
+    assert nowplaying.utils.safe_stopevent_check(mock_stopevent) is False
+
+    # Test normal case - stopevent is set
+    mock_stopevent.is_set.return_value = True
+    assert nowplaying.utils.safe_stopevent_check(mock_stopevent) is True
+
+
+def test_safe_stopevent_check_windows_shutdown_errors():
+    ''' Test safe_stopevent_check handles Windows shutdown pipe errors gracefully '''
+    # Test BrokenPipeError (Windows shutdown scenario)
+    mock_stopevent = Mock()
+    mock_stopevent.is_set.side_effect = BrokenPipeError("The pipe is being closed")
+    result = nowplaying.utils.safe_stopevent_check(mock_stopevent)
+    assert result is True, "BrokenPipeError should be treated as stop requested"
+
+    # Test EOFError
+    mock_stopevent.is_set.side_effect = EOFError("EOF error")
+    result = nowplaying.utils.safe_stopevent_check(mock_stopevent)
+    assert result is True, "EOFError should be treated as stop requested"
+
+    # Test OSError
+    mock_stopevent.is_set.side_effect = OSError("OS error")
+    result = nowplaying.utils.safe_stopevent_check(mock_stopevent)
+    assert result is True, "OSError should be treated as stop requested"
+
+
+def test_safe_stopevent_check_windows_specific():
+    ''' Test safe_stopevent_check specifically simulates Windows [WinError 232] scenario '''
+    # This simulates the exact Windows error: BrokenPipeError [WinError 232]
+    mock_stopevent = Mock()
+
+    # Create a more realistic Windows BrokenPipeError
+    windows_error = BrokenPipeError(232, "The pipe is being closed")
+    mock_stopevent.is_set.side_effect = windows_error
+
+    result = nowplaying.utils.safe_stopevent_check(mock_stopevent)
+    assert result is True, "Windows BrokenPipeError [WinError 232] should be handled gracefully"
+
+    # Verify the mock was called (showing the function tried to check stopevent)
+    mock_stopevent.is_set.assert_called_once()
+
+
+def test_safe_stopevent_check_preserves_other_exceptions():
+    ''' Test that safe_stopevent_check only catches expected shutdown errors '''
+    mock_stopevent = Mock()
+
+    # Test that other exceptions are not caught (they should propagate)
+    mock_stopevent.is_set.side_effect = ValueError("Some other error")
+
+    try:
+        nowplaying.utils.safe_stopevent_check(mock_stopevent)
+        assert False, "ValueError should not be caught - it should propagate"
+    except ValueError:
+        # This is expected - ValueError should not be caught
+        pass

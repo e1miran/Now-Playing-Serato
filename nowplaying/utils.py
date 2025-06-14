@@ -44,6 +44,22 @@ CUSTOM_TRANSLATE = str.maketrans(MISSED_TRANSLITERAL + MISSED_TRANSLITERAL.lower
                                  REPLACED_CHARACTERS + REPLACED_CHARACTERS.lower())
 
 
+def safe_stopevent_check(stopevent):
+    """
+    Safely check if stopevent is set, handling BrokenPipeError during shutdown.
+    Returns True if stopevent is set OR if pipe is broken (indicating shutdown).
+
+    This fixes Windows shutdown errors where multiprocessing.Manager() closes
+    pipes before subprocesses finish, causing BrokenPipeError when accessing
+    managed Event objects.
+    """
+    try:
+        return stopevent.is_set()
+    except (BrokenPipeError, EOFError, OSError):
+        # If we can't check the stopevent, assume we should stop
+        return True
+
+
 class HTMLFilter(HTMLParser):
     ''' simple class to strip HTML '''
 

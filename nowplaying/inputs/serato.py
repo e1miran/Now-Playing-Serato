@@ -335,6 +335,15 @@ class SeratoHandler():  #pylint: disable=too-many-instance-attributes
         if self.mixmode not in ['newest', 'oldest']:
             self.mixmode = 'newest'
 
+        # Network failure tracking for circuit breaker pattern
+        self.network_failure_count = 0
+        self.last_network_failure_time = 0
+        self.backoff_until = 0
+
+        # Track change detection for log spam reduction
+        self.last_extracted_track = None
+        self.last_extraction_method = None
+
     async def start(self):
         ''' perform any startup tasks '''
         if self.seratodir and self.mode == 'local':
@@ -535,8 +544,12 @@ class SeratoHandler():  #pylint: disable=too-many-instance-attributes
         track_xpath = f'//div[@id="track_{current_track_id}"]//div[@class="playlist-trackname"]/text()'  # pylint: disable=line-too-long
         result = tree.xpath(track_xpath)
         if result:
-            logging.debug("Method 1 success: JavaScript+XPath (track_%s)", current_track_id)
-            return result[0]
+            # Only log when track changes to reduce spam
+            track_text = result[0]
+            if track_text != getattr(SeratoHandler, '_last_logged_track', None):
+                logging.debug("Method 1 success: JavaScript+XPath (track_%s)", current_track_id)
+                SeratoHandler._last_logged_track = track_text
+            return track_text
         return None
 
     @staticmethod
@@ -574,30 +587,75 @@ class SeratoHandler():  #pylint: disable=too-many-instance-attributes
                 return cleaned
         return None
 
-    def getremoteplayingtrack(self):  # pylint: disable=too-many-return-statements, too-many-branches
+    def getremoteplayingtrack(self):  # pylint: disable=too-many-return-statements
         ''' get the currently playing title from Live Playlists '''
 
         if self.mode == 'local':
             logging.debug('in local mode; skipping')
             return
 
-        #
-        # It is hard to believe in 2021, we are still scraping websites
-        # and companies don't have APIs for data.
-        #
-        try:
-            page = requests.get(self.url, timeout=5)
-        except Exception as error:  # pylint: disable=broad-except
-            logging.error("Cannot process %s: %s", self.url, error)
+        # Circuit breaker: check if we should back off due to recent failures
+        if not self._can_make_request():
             return
 
+        # Fetch the page with error handling
+        page = self._fetch_page()
         if not page:
             return
 
+        # Extract track information
+        track_text = self._extract_track_from_page(page)
+        if not track_text:
+            return
+
+        # Parse and store the track data
+        self._parse_and_store_track(track_text)
+
+    def _can_make_request(self):
+        ''' Check if we can make a request based on circuit breaker state '''
+        current_time = time.time()
+        return current_time >= self.backoff_until
+
+    def _fetch_page(self):
+        ''' Fetch the page with network error handling '''
+        current_time = time.time()
+        try:
+            page = requests.get(self.url, timeout=5)
+            # Success: reset failure tracking
+            self.network_failure_count = 0
+            self.backoff_until = 0
+            return page
+        except Exception as error:  # pylint: disable=broad-except
+            self._handle_network_failure(current_time, error)
+            return None
+
+    def _handle_network_failure(self, current_time, error):
+        ''' Handle network failure with live DJ-friendly backoff '''
+        self.network_failure_count += 1
+        self.last_network_failure_time = current_time
+
+        # Live DJ backoff: 1s, 2s, 3s, then max 5s
+        if self.network_failure_count <= 3:
+            backoff_seconds = self.network_failure_count
+        else:
+            backoff_seconds = 5
+        self.backoff_until = current_time + backoff_seconds
+
+        # Reduce log spam: only log every 10th error after first few
+        should_log = (self.network_failure_count <= 3 or
+                     self.network_failure_count % 10 == 0)
+
+        if should_log:
+            if self.network_failure_count == 1:
+                logging.error("Cannot process %s: %s", self.url, error)
+            else:
+                logging.error("Cannot process %s: %s (failure #%d, backing off for %ds)",
+                            self.url, error, self.network_failure_count, backoff_seconds)
+
+    def _extract_track_from_page(self, page):
+        ''' Extract track information from the page '''
         try:
             tree = lxml.html.fromstring(page.text)
-            track_text = None
-
             # Try methods in order of reliability
             extraction_methods = [
                 ('JavaScript+XPath',
@@ -610,19 +668,25 @@ class SeratoHandler():  #pylint: disable=too-many-instance-attributes
             for method_name, method_func in extraction_methods:
                 try:
                     if track_text := method_func():
-                        logging.debug("Successfully extracted track using: %s", method_name)
-                        break
+                        # Only log when track or method changes to reduce spam
+                        if (track_text != self.last_extracted_track or
+                            method_name != self.last_extraction_method):
+                            logging.debug("Successfully extracted track using: %s", method_name)
+                            self.last_extracted_track = track_text
+                            self.last_extraction_method = method_name
+                        return track_text
                 except Exception as method_error:  # pylint: disable=broad-except
                     logging.debug("Method %s failed: %s", method_name, method_error)
                     continue
-
-            # Convert to expected list format for compatibility with existing code
-            item = [track_text] if track_text else None
-
+            return None
         except Exception as error:  # pylint: disable=broad-except
             logging.error("Cannot process %s: %s", self.url, error)
-            return
+            return None
 
+    def _parse_and_store_track(self, track_text):
+        ''' Parse track text and store in playingadat '''
+        # Convert to expected list format for compatibility with existing code
+        item = [track_text] if track_text else None
         if not item:
             return
 
@@ -636,34 +700,33 @@ class SeratoHandler():  #pylint: disable=too-many-instance-attributes
             self.playingadat = {}
             return
 
+        # Parse artist and title
         if ' - ' not in tdat:
             artist = None
             title = tdat.strip()
         else:
-            # artist - track
-            #
             # The only hope we have is to split on ' - ' and hope that the
             # artist/title doesn't have a similar split.
             (artist, title) = tdat.split(' - ', 1)
 
+        # Clean up artist
         if not artist or artist == '.':
             artist = None
         else:
             artist = artist.strip()
 
-        self.playingadat['artist'] = artist
-
+        # Clean up title
         if not title or title == '.':
             title = None
         else:
             title = title.strip()
 
+        # Store the results
+        self.playingadat['artist'] = artist
         self.playingadat['title'] = title
 
         if not title and not artist:
             self.playingadat = {}
-
-        return
 
     def _get_tidal_cover(self, filename):
         ''' try to get the cover from tidal '''
@@ -743,6 +806,13 @@ class Plugin(InputPlugin):  #pylint: disable=too-many-instance-attributes
         self.serato = None
         self.mixmode = "newest"
         self.testmode = False
+        # Network failure tracking for circuit breaker pattern
+        self.network_failure_count = 0
+        self.last_network_failure_time = 0
+        self.backoff_until = 0
+        # Track last extracted track to reduce success log spam
+        self.last_extracted_track = None
+        self.last_extraction_method = None
 
     def install(self):
         ''' auto-install for Serato '''
