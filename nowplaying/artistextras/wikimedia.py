@@ -228,8 +228,8 @@ class Plugin(ArtistExtrasPlugin):
             logging.exception("Async metadata breaks wikimedia (%s): %s", err, metadata)
             return None
 
-        # Return None if no valid pages were processed
-        return mymeta if processed_any_page else None
+        # Always return a dictionary, even if empty
+        return mymeta if processed_any_page else {}
 
     def providerinfo(self):  # pylint: disable=no-self-use
         """return list of what is provided by this plug-in"""
