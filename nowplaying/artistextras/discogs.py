@@ -53,6 +53,11 @@ class Plugin(ArtistExtrasPlugin):
             result = await self.client.search_async(
                 album_title, artist=artist_name, search_type=search_type
             )
+            # search_async returns None on transient errors (429, network);
+            # propagating None tells apicache to skip caching so the next
+            # call retries instead of serving a poisoned empty result.
+            if result is None:
+                return None
             # Convert to JSON-serializable format for caching
             if hasattr(result, "results"):
                 return {
@@ -255,6 +260,11 @@ class Plugin(ArtistExtrasPlugin):
             return None, None
         except Exception as error:  # pragma: no cover pylint: disable=broad-except
             logging.error("discogs async hit %s", error)
+            return None, None
+
+        # _search_async_cached returns None on transient errors (so the empty
+        # result is not cached); treat that the same as "no match here".
+        if resultlist is None:
             return None, None
 
         for result in resultlist:

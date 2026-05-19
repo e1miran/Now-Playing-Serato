@@ -34,6 +34,17 @@ class Plugin(ArtistExtrasPlugin):
                 async with session.get(
                     f"{baseurl}?api_key={apikey}", timeout=aiohttp.ClientTimeout(total=delay)
                 ) as response:
+                    # Treat rate limits and server errors as transient — return
+                    # None so apicache does not cache a poisoned body for the
+                    # 7-day TTL.  A 404 from fanart.tv means "artist not in
+                    # database", which is legitimate to cache.
+                    if response.status == 429 or response.status >= 500:
+                        logging.warning(
+                            "fanart.tv transient HTTP %d for artistid %s; not caching",
+                            response.status,
+                            artistid,
+                        )
+                        return None
                     return await response.json()
         except TimeoutError:
             logging.error("fantart.tv async timeout getting artistid %s", artistid)
